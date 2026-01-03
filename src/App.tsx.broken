@@ -1,0 +1,375 @@
+import { useState, useEffect, useRef } from 'react';
+import { Header } from './components/Header';
+import { TranscriptPanel } from './components/TranscriptPanel';
+import { SummaryPanel } from './components/SummaryPanel';
+import { FillerPanel } from './components/FillerPanel';
+import { MetricsPanel } from './components/MetricsPanel';
+import { Footer } from './components/Footer';
+import { speak } from './tts/speaker';
+import { getFiller } from './ai/fillerEngine';
+import './App.css';
+import './styles/Layout.css';
+
+interface TranscriptMessage {
+  id: string;
+  text: string;
+  timestamp: string;
+  speaker: 'user' | 'assistant';
+}
+
+function App() {
+  const [messages, setMessages] = useState<TranscriptMessage[]>([]);
+  const [summary, setSummary] = useState('');
+  const [lastFillerPhrase, setLastFillerPhrase] = useState('');
+  const [isListening, setIsListening] = useState(false);
+  const [isSummaryLoading, setIsSummaryLoading] = useState(false);
+  const [lastFillerTime, setLastFillerTime] = useState(0);
+  const [phraseCount, setPhraseCount] = useState(0);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  
+  const [metrics, setMetrics] = useState({
+    fillerCount: 0,
+    pauseCount: 0,
+    averagePauseDuration: 0,
+    speakingTime: 0,
+    latency: 0,
+    modelLoadTime: 0,
+    isOffline: !navigator.onLine
+  });
+
+  const workerRef = useRef<Worker | null>(null);
+  const recognitionRef = useRef<any>(null);
+  const startTimeRef = useRef<number>(0);
+  const pauseCheckIntervalRef = useRef<any>(null);
+  const summaryStartTimeRef = useRef<number>(0);
+
+  useEffect(() => {
+    const updateOnlineStatus = () => {
+      setMetrics(prev => ({ ...prev, isOffline: !navigator.onLine }));
+    };
+    window.addEventListener('online', updateOnlineStatus);
+    window.addEventListener('offline', updateOnlineStatus);
+
+    const t0 = performance.now();
+    workerRef.current = new Worker(
+      new URL('./workers/ai.worker.ts', import.meta.url),
+      { type: 'module' }
+    );
+
+    workerRef.current.onmessage = (event) => {
+      const { type, payload } = event.data;
+      
+      switch (type) {
+        case 'INITIALIZED':
+          const modelLoadTime = performance.now() - t0;
+          setMetrics(prev => ({ ...prev, modelLoadTime }));
+          console.log(`✅ AI Worker initialized in ${modelLoadTime.toFixed(2)}ms`);
+          break;
+        case 'SUMMARY_RESULT':
+          const latency = performance.now() - summaryStartTimeRef.current;
+          setSummary(payload.summary);
+          setIsSummaryLoading(false);
+          setMetrics(prev => ({ ...prev, latency }));
+          break;
+        case 'FILLERS_DETECTED':
+          setMetrics(prev => ({
+            ...prev,
+            fillerCount: prev.fillerCount + payload.count
+          }));
+          break;
+        case 'PAUSE_METRICS':
+          setMetrics(prev => ({
+            ...prev,
+            pauseCount: payload.count,
+            averagePauseDuration: payload.averageDuration
+          }));
+          
+          if (payload.isPaused && isListening) {
+            const now = Date.now();
+            if (now - lastFillerTime > 3000) {
+              const fillerPhrase = getFiller('thinking');
+              speak(fillerPhrase);
+              setLastFillerPhrase(fillerPhrase);
+              setPhraseCount(prev => prev + 1);
+              setLastFillerTime(now);
+            }
+          }
+          break;
+        case 'ERROR':
+          console.error('Worker error:', payload.error);
+          break;
+      }
+    };
+
+    workerRef.current.postMessage({ type: 'INITIALIZE' });
+
+    if ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window) {
+      const SpeechRecognition = (window as any).webkitSpeechRecognition || (window as any).SpeechRecognition;
+      recognitionRef.current = new SpeechRecognition();
+      recognitionRef.current.continuous = true;
+      recognitionRef.current.interimResults = true;
+      recognitionRef.current.lang = 'en-US';
+
+      recognitionRef.current.onresult = (event: any) => {
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const transcript = event.results[i][0].transcript;
+          if (event.results[i].isFinal) {
+            const now = new Date();
+            const timestamp = now.toLocaleTimeString('en-US', { hour12: false });
+            
+            setMessages(prev => [...prev, {
+              id: Date.now().toString(),
+              text: transcript.trim(),
+              timestamp,
+              speaker: 'user'
+            }]);
+            
+            workerRef.current?.postMessage({
+              type: 'DETECT_FILLERS',
+              payload: { text: transcript }
+            });
+          }
+        }
+        
+        workerRef.current?.postMessage({ type: 'UPDATE_PAUSE' });
+      };
+
+      recognitionRef.current.onstart = () => {
+        console.log('🎤 Recording started - speak now!');
+      };
+
+      recognitionRef.current.onerror = (event: any) => {
+        console.error('❌ Speech recognition error:', event.error);
+        if (event.error === 'no-speech') {
+          console.log('No speech detected - please speak louder');
+        } else if (event.error === 'audio-capture') {
+          alert('Microphone not accessible. Please check permissions.');
+        } else if (event.error === 'not-allowed') {
+          alert('Microphone permission denied. Please allow microphone access.');
+        }
+      };
+
+      recognitionRef.current.onend = () => {
+        console.log('🔴 Recognition ended');
+        if (isListening) {
+          console.log('Restarting recognition...');
+          try {
+            recognitionRef.current?.start();
+          } catch (error) {
+            console.error('Error restarting recognition:', error);
+            setIsListening(false);
+          }
+        }
+      };
+    } else {
+      console.error('❌ Speech recognition not supported in this browser');
+      alert('Speech recognition is not supported. Please use Chrome or Edge browser.');
+    }
+
+    return () => {
+      workerRef.current?.terminate();
+      recognitionRef.current?.stop();
+      window.removeEventListener('online', updateOnlineStatus);
+      window.removeEventListener('offline', updateOnlineStatus);
+      if (pauseCheckIntervalRef.current) {
+        clearInterval(pauseCheckIntervalRef.current);
+      }
+    };
+  }, [isListening, lastFillerTime]);
+
+  useEffect(() => {
+    if (isListening) {
+      const interval = setInterval(() => {
+        setMetrics(prev => ({
+          ...prev,
+          speakingTime: Date.now() - startTimeRef.current
+        }));
+      }, 1000);
+      return () => clearInterval(interval);
+    }
+  }, [isListening]);
+
+  const startListening = () => {
+    if (!recognitionRef.current) {
+      alert('Speech recognition is not supported in your browser. Please use Chrome or Edge.');
+      return;
+    }
+
+    try {
+      recognitionRef.current.start();
+      setIsListening(true);
+      startTimeRef.current = Date.now();
+      
+      pauseCheckIntervalRef.current = setInterval(() => {
+        workerRef.current?.postMessage({ type: 'UPDATE_PAUSE' });
+      }, 500);
+      
+      console.log('✅ Speech recognition started successfully');
+    } catch (error: any) {
+      console.error('❌ Failed to start speech recognition:', error);
+      if (error.message && error.message.includes('already started')) {
+        console.log('Recognition already running, stopping first...');
+        recognitionRef.current.stop();
+        setTimeout(() => startListening(), 100);
+      } else {
+        alert('Could not start recording. Please check microphone permissions.');
+      }
+    }
+  };
+
+  const stopListening = () => {
+    if (recognitionRef.current) {
+      recognitionRef.current.stop();
+      setIsListening(false);
+      
+      if (pauseCheckIntervalRef.current) {
+        clearInterval(pauseCheckIntervalRef.current);
+      }
+      
+      // Wait briefly to ensure last message is captured
+      setTimeout(() => {
+        setMessages(currentMessages => {
+          const fullTranscript = currentMessages.map(m => m.text).join(' ');
+          if (fullTranscript && fullTranscript.trim().length > 0) {
+            setIsSummaryLoading(true);
+            summaryStartTimeRef.current = performance.now();
+            workerRef.current?.postMessage({
+              type: 'SUMMARIZE',
+              payload: { text: fullTranscript }
+            });
+          }
+          return currentMessages;
+        });
+      }, 100);
+    }
+  };
+
+  const handleReset = () => {
+    setMessages([]);
+    setSummary('');
+    setLastFillerPhrase('');
+    setPhraseCount(0);
+    setMetrics(prev => ({
+      ...prev,
+      fillerCount: 0,
+      pauseCount: 0,
+      averagePauseDuration: 0,
+      speakingTime: 0,
+      latency: 0
+    }));
+    workerRef.current?.postMessage({ type: 'RESET' });
+  };
+  const handleSpeak = () => {
+    if (summary && summary.trim().length > 0) {
+      setIsSpeaking(true);
+      
+      // Cancel any ongoing speech
+      window.speechSynthesis.cancel();
+      
+      const utterance = new SpeechSynthesisUtterance(summary);
+      utterance.lang = 'en-US';
+      utterance.rate = 0.9;
+      utterance.pitch = 1.0;
+      utterance.volume = 1.0;
+      
+      utterance.onstart = () => {
+        console.log('🔊 Speaking summary...');
+        setIsSpeaking(true);
+      };
+      
+      utterance.onend = () => {
+        console.log('✅ Finished speaking');
+        setIsSpeaking(false);
+      };
+      
+      utterance.onerror = (error) => {
+        console.error('❌ Speech error:', error);
+        setIsSpeaking(false);
+      };
+      
+      window.speechSynthesis.speak(utterance);
+    } else {
+      alert('No summary available to speak. Please stop recording first.');
+    }
+  };
+  
+  const handleTestFiller = () => {
+    const fillerPhrase = getFiller('thinking');
+    speak(fillerPhrase);
+    setLastFillerPhrase(fillerPhrase);
+    setPhraseCount(prev => prev + 1);
+  };
+
+  const formatDuration = (ms: number): string => {
+    const seconds = Math.floor(ms / 1000);
+    const minutes = Math.floor(seconds / 60);
+    return `${minutes}:${(seconds % 60).toString().padStart(2, '0')}`;
+  };
+
+  const metricsData = [
+    { label: 'Model Load Time', value: metrics.modelLoadTime.toFixed(2), unit: 'ms', status: 'good' as const },
+    { label: 'Inference Time', value: metrics.latency.toFixed(2), unit: 'ms', status: 'good' as const },
+    { label: 'Pause Detection', value: (metrics.averagePauseDuration / 1000).toFixed(2), unit: 'sec', status: 'good' as const },
+    { label: 'Filler Words Detected', value: metrics.fillerCount.toString(), unit: '', status: metrics.fillerCount > 10 ? 'warning' as const : 'normal' as const },
+    { label: 'Speaking Time', value: formatDuration(metrics.speakingTime), unit: '', status: 'normal' as const },
+    { label: 'Pauses', value: metrics.pauseCount.toString(), unit: '', status: 'normal' as const },
+  ];
+
+  return (
+    <div className="app">
+      <Header />
+      
+      <main className="main-content">
+        <div className="container">
+          <div className="controls-bar">
+            <button 
+              onClick={isListening ? stopListening : startListening}
+              className={`btn ${isListening ? 'btn-danger' : 'btn-primary'}`}
+            >
+              {isListening ? '⏹ Stop Recording' : '🎤 Start Recording'}
+            <div className="right-column">
+              <SummaryPanel summary={summary} isLoading={isSummaryLoading} isSpeaking={isSpeaking} />
+              <FillerPanel lastPhrase={lastFillerPhrase} phraseCount={phraseCount} />
+            </div>bled={isListening}
+              className="btn btn-secondary"
+            >
+              🔄 Reset
+            </button>
+            <button 
+              onClick={handleSpeak} 
+              disabled={!summary}
+              className="btn btn-info"
+            >
+              🔊 Speak Summary
+            </button>
+            <button 
+              onClick={handleTestFiller}
+              className="btn btn-purple"
+            >
+              💬 Test Filler Phrase
+            </button>
+          </div>
+
+          <div className="layout-grid">
+            <div className="left-column">
+              <TranscriptPanel messages={messages} isListening={isListening} />
+            </div>
+            
+            <div className="right-column">
+              <SummaryPanel summary={summary} isLoading={isSummaryLoading} />
+              <FillerPanel lastPhrase={lastFillerPhrase} phraseCount={phraseCount} />
+            </div>
+          </div>
+          
+          <div className="metrics-section">
+            <MetricsPanel metrics={metricsData} />
+          </div>
+        </div>
+      </main>
+      
+      <Footer />
+    </div>
+  );
+}
+
+export default App;
