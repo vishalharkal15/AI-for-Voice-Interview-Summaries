@@ -298,4 +298,5 @@ Contributions welcome! Please:
 
 ## 👨‍💻 Author
 
-Built with React, ONNX, and modern Web APIs.
+Developed by Vishal Harkal
+
